@@ -12,6 +12,7 @@ import sgtk
 import nuke
 import sys
 import os
+import time
 import nukescripts
 import logging
 
@@ -91,6 +92,11 @@ class NukeEngine(sgtk.platform.Engine):
     # Define the different areas where menu events can occur in Hiero.
     HIERO_BIN_AREA, HIERO_SPREADSHEET_AREA, HIERO_TIMELINE_AREA = range(3)
 
+    # How long, in milliseconds, to wait between checks that panel threads have
+    # stopped when Nuke quits, and how long, in seconds, to wait for all of them.
+    _QUIT_THREAD_POLL_INTERVAL = 50
+    _QUIT_THREAD_TIMEOUT = 2.0
+
     def __init__(self, *args, **kwargs):
         # For the short term, we will treat Nuke Studio as if it
         # is Hiero. This logic will change once we have true Nuke
@@ -104,6 +110,9 @@ class NukeEngine(sgtk.platform.Engine):
         self._processed_paths = []
         self._processed_environments = []
         self._previous_generators = []
+        self._engine_destroyed = False
+        self._main_window = None
+        self._quit_handled = False
 
         super().__init__(*args, **kwargs)
 
@@ -241,41 +250,42 @@ For information regarding support engine versions, please visit this page:
             )
 
             if self.has_ui:
-                sgtk.platform.qt.QtGui.QMessageBox.warning(
-                    # Use QMessageBox instead of nuke.message because:
-                    # - nuke.message is not available in Hiero
-                    # - nuke.message doesn't allow to set the title
-                    # Overall, this is a better user experience
-                    None,  # parent
-                    "Warning - Flow Production Tracking Compatibility!".ljust(
-                        # Padding to try to prevent the dialog being insanely narrow
-                        70
-                    ),
-                    """
-Flow Production Tracking no longer supports {product} versions older than
-{version}.
-You can continue to use Toolkit but you may experience bugs or instabilities.
-
-For information regarding support engine versions, please visit this page:
-{url_doc_supported_versions}
-                    """.strip()
-                    .replace(
-                        # Presence of \n breaks the Rich Text Format
-                        "\n",
-                        "<br>",
-                    )
-                    .format(
-                        product="Nuke",
-                        url_doc_supported_versions='<a style="color: {color}" href="{u}">{u}</a>'.format(
-                            u=url_doc_supported_versions,
-                            color=sgtk.platform.constants.SG_STYLESHEET_CONSTANTS.get(
-                                "SG_HIGHLIGHT_COLOR",
-                                "#18A7E3",
-                            ),
+                if self.get_setting("display_min_supported_version_warning_dialog"):
+                    sgtk.platform.qt.QtGui.QMessageBox.warning(
+                        # Use QMessageBox instead of nuke.message because:
+                        # - nuke.message is not available in Hiero
+                        # - nuke.message doesn't allow to set the title
+                        # Overall, this is a better user experience
+                        None,  # parent
+                        "Warning - Flow Production Tracking Compatibility!".ljust(
+                            # Padding to try to prevent the dialog being insanely narrow
+                            70
                         ),
-                        version=self.version_str(VERSION_OLDEST_SUPPORTED),
-                    ),
-                )
+                        """
+    Flow Production Tracking no longer supports {product} versions older than
+    {version}.
+    You can continue to use Toolkit but you may experience bugs or instabilities.
+
+    For information regarding support engine versions, please visit this page:
+    {url_doc_supported_versions}
+                        """.strip()
+                        .replace(
+                            # Presence of \n breaks the Rich Text Format
+                            "\n",
+                            "<br>",
+                        )
+                        .format(
+                            product="Nuke",
+                            url_doc_supported_versions='<a style="color: {color}" href="{u}">{u}</a>'.format(
+                                u=url_doc_supported_versions,
+                                color=sgtk.platform.constants.SG_STYLESHEET_CONSTANTS.get(
+                                    "SG_HIGHLIGHT_COLOR",
+                                    "#18A7E3",
+                                ),
+                            ),
+                            version=self.version_str(VERSION_OLDEST_SUPPORTED),
+                        ),
+                    )
 
         elif nuke_version <= VERSION_NEWEST_SUPPORTED:
             # Within the range of supported versions
@@ -406,6 +416,26 @@ Please report any issues to:
             self.post_app_init_nuke()
         else:
             self.post_app_init_nuke()
+
+        # Instantiate FlowHost if current context is configured with Flow
+        if hasattr(self.context, "flow_project_id") and self.context.flow_project_id:
+            # NOTE: placing this import at the top of the module causes errors
+            #       so it must be localized
+            from flowam.host import NukeHost
+
+            self.logger.info("Instantiating Flow host as NukeHost...")
+            self._flow_host = NukeHost()
+
+        if self.has_ui:
+            # Shut down Toolkit panels and dialogs when Nuke quits, see _on_quit.
+            app = sgtk.platform.qt.QtGui.QApplication.instance()
+            app.aboutToQuit.connect(self._on_quit)
+            app.lastWindowClosed.connect(self._on_quit)
+            if not self._connect_main_window_destroyed():
+                # Nuke can create its main window after the engine has started.
+                sgtk.platform.qt.QtCore.QTimer.singleShot(
+                    0, self._connect_main_window_destroyed
+                )
 
     def post_app_init_studio(self):
         """
@@ -690,6 +720,22 @@ Please report any issues to:
         if self.has_ui:
             self._menu_generator.destroy_menu()
 
+            # A context switch creates a new engine, which connects its own handlers.
+            app = sgtk.platform.qt.QtGui.QApplication.instance()
+            for signal in (app.aboutToQuit, app.lastWindowClosed):
+                try:
+                    signal.disconnect(self._on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+            if self._main_window is not None:
+                try:
+                    self._main_window.destroyed.disconnect(self._on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+                self._main_window = None
+
+        self._engine_destroyed = True
+
         if self.hiero_enabled or self.studio_enabled:
             import hiero.core
 
@@ -707,6 +753,132 @@ Please report any issues to:
                     "kSelectionChanged",
                     self._handle_studio_selection_change,
                 )
+
+    def _connect_main_window_destroyed(self):
+        """
+        Connect the ``destroyed`` signal of Nuke's main window to ``_on_quit``.
+
+        :returns: ``True`` if this doesn't need to be tried again, ``False`` if
+            Nuke's main window doesn't exist yet.
+        """
+        if self._engine_destroyed or self._main_window is not None:
+            return True
+
+        QtGui = sgtk.platform.qt.QtGui
+        for widget in QtGui.QApplication.topLevelWidgets():
+            if isinstance(widget, QtGui.QMainWindow):
+                self._main_window = widget
+                widget.destroyed.connect(self._on_quit)
+                self.logger.debug("Shutting down Toolkit when %s is destroyed.", widget)
+                return True
+
+        self.logger.debug("Nuke's main window doesn't exist yet.")
+        return False
+
+    def _on_quit(self):
+        """
+        Close the Toolkit panels and dialogs open in Nuke when Nuke quits.
+
+        Panel apps, like the Flow Production Tracking panel, and dialog apps,
+        like the Loader and Publish, run background ``QThread`` objects that
+        they only stop when their panel or dialog is closed. When Nuke 16 quits,
+        it destroys its main window, with the panels docked in it and the
+        dialogs parented to it, without closing them. Qt 6 aborts when it
+        destroys a ``QThread`` that is still running, and Nuke shows its crash
+        report after quitting.
+
+        Once the user has confirmed quitting, Nuke takes one of several paths,
+        even for the same choice at the save prompt:
+
+        - It hides its main window, so ``QApplication.lastWindowClosed`` is
+          emitted.
+        - It emits ``QApplication.aboutToQuit``, then destroys its main window.
+        - It destroys its main window straight away, and emits neither signal
+          until the panels and dialogs are already destroyed. The main window's
+          ``destroyed`` signal is emitted before its children are deleted, so
+          this is handled there.
+
+        All three signals are connected, and only the first one to be emitted
+        is handled.
+
+        Each panel and dialog is closed so its app shuts down as if the user
+        had closed it, then the threads they own get a short time to stop,
+        while the Qt event loop is still processed.
+        """
+        if self._quit_handled:
+            return
+        self._quit_handled = True
+
+        import tk_nuke_qt
+
+        QtCore = sgtk.platform.qt.QtCore
+        QtGui = sgtk.platform.qt.QtGui
+
+        # Nuke keeps closed panels around, and when a panel is shown again its
+        # app widget can move to a new panel, so several panels can share one
+        # app widget. Close each app widget once, unless it was already closed.
+        wrappers = [
+            widget
+            for widget in QtGui.QApplication.allWidgets()
+            if isinstance(widget, tk_nuke_qt.ToolkitWidgetWrapper)
+        ]
+        handled = [wrapper.toolkit_widget for wrapper in wrappers if wrapper.closed]
+        panels = []
+        for wrapper in wrappers:
+            if any(wrapper.toolkit_widget is widget for widget in handled):
+                continue
+            panels.append(wrapper)
+            handled.append(wrapper.toolkit_widget)
+        self.logger.debug("Nuke is quitting: closing %d Toolkit panels.", len(panels))
+
+        threads = []
+        for panel in panels:
+            try:
+                panel.close()
+                if panel.toolkit_widget is not None:
+                    threads.extend(panel.toolkit_widget.findChildren(QtCore.QThread))
+            except Exception:
+                self.logger.exception("Could not close panel %s.", panel)
+
+        # Dialogs created with show_dialog, like the Loader and Publish. Closing
+        # a dialog detaches its app widget, so find the threads beforehand.
+        dialogs = list(self.created_qt_dialogs)
+        self.logger.debug("Nuke is quitting: closing %d Toolkit dialogs.", len(dialogs))
+        for dialog in dialogs:
+            try:
+                dialog_threads = dialog.findChildren(QtCore.QThread)
+            except RuntimeError:
+                # The dialog's C++ object was already deleted, so it's closed.
+                continue
+            try:
+                dialog.close()
+                threads.extend(dialog_threads)
+            except Exception:
+                self.logger.exception("Could not close dialog %s.", dialog)
+
+        # Some threads, like the shotgunutils results dispatcher, call into the
+        # main thread while they stop, so keep processing events while waiting.
+        deadline = time.monotonic() + self._QUIT_THREAD_TIMEOUT
+        running = []
+        for thread in threads:
+            try:
+                while thread.isRunning() and time.monotonic() < deadline:
+                    QtCore.QCoreApplication.processEvents()
+                    thread.wait(self._QUIT_THREAD_POLL_INTERVAL)
+                if thread.isRunning():
+                    running.append(thread)
+            except RuntimeError:
+                # The thread's C++ object was already deleted, so it stopped.
+                pass
+
+        if running:
+            self.logger.warning(
+                "%d Toolkit threads still running after %s seconds, Nuke might "
+                "crash on quit: %s",
+                len(running),
+                self._QUIT_THREAD_TIMEOUT,
+                running,
+            )
 
     def post_context_change(self, old_context, new_context):
         """
