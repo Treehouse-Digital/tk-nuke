@@ -18,6 +18,15 @@ exclude: "ui\/.*py$|httplib.py|urllib2.py"
 
 # List of super useful formatters.
 repos:
+  # Begin ---- Treehouse additions ----
+  - repo: https://github.com/Treehouse-Digital/changelog-versions-linked
+    rev: 0.2.1
+    hooks:
+      #  To be done before end-of-file-fixer
+      - id: changelog-versions-linked
+        args: ["--insert-after-re", "<!-- LINKS -->"]
+  # End ---- Treehouse additions ----
+
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:

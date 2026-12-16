@@ -1,3 +1,5 @@
+[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/Treehouse-Digital/tk-nuke/master.svg)](https://results.pre-commit.ci/latest/github/Treehouse-Digital/tk-nuke/master)
+
 # Toolkit Engine for Nuke
 
 ![Supported Nuke versions: 15.0v1 - 17.0v1](https://img.shields.io/badge/Nuke-15.0v1_--_17.0v1-blue.svg?logo=nuke "Supported Nuke versions")
